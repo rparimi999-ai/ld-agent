@@ -1,0 +1,150 @@
+import os
+import json
+import hashlib
+from pathlib import Path
+
+import pandas as pd
+import streamlit as st
+from dotenv import load_dotenv
+
+from langchain_openai import ChatOpenAI
+from langchain_core.messages import SystemMessage, HumanMessage
+
+load_dotenv()
+
+DATA_PATH = Path("data/ld_simulation.csv")
+CACHE_DIR = Path(".cache")
+CACHE_DIR.mkdir(exist_ok=True)
+
+st.set_page_config(page_title="L&D Agent", layout="wide")
+st.title("L&D Recommendation Agent")
+
+
+# -------------------------
+# Helpers
+# -------------------------
+def file_cache_key(model: str, temperature: float, employee_row: dict) -> str:
+    payload = {"model": model, "temperature": temperature, "employee": employee_row}
+    raw = json.dumps(payload, sort_keys=True).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
+
+
+def cache_get(key: str):
+    p = CACHE_DIR / f"{key}.json"
+    if p.exists():
+        return json.loads(p.read_text())
+    return None
+
+
+def cache_set(key: str, value: dict):
+    p = CACHE_DIR / f"{key}.json"
+    p.write_text(json.dumps(value, indent=2))
+
+
+def build_prompt(emp: dict) -> str:
+    return f"""
+Employee profile:
+- Name: {emp.get("name")}
+- Role: {emp.get("role")}
+- Level: {emp.get("level")}
+- Department/Function: {emp.get("function")}
+- Current skills: {emp.get("current_skills")}
+- Skill gaps: {emp.get("skill_gaps")}
+- Career goal (6-12 months): {emp.get("career_goal")}
+
+Task:
+Create a personalized learning plan with:
+1) Technical resources (3-5)
+2) Soft skills resources (2-4)
+3) Leadership/management resources (2-4)
+
+For each item include: title, type (course/book/article/project), time estimate, and a 1-2 sentence justification tied to gaps + goal.
+
+Return JSON with keys: technical, soft_skills, leadership, summary.
+""".strip()
+
+
+# -------------------------
+# Load dataset
+# -------------------------
+if not DATA_PATH.exists():
+    st.error("Missing data/ld_simulation.csv. Create it first.")
+    st.stop()
+
+df = pd.read_csv(DATA_PATH)
+
+required_cols = {"name", "role"}
+missing = required_cols - set(df.columns)
+if missing:
+    st.error(f"CSV is missing required columns: {sorted(list(missing))}")
+    st.stop()
+
+
+def employee_label(i: int) -> str:
+    name = str(df.loc[i, "name"])
+    role = str(df.loc[i, "role"])
+    return f"{name} – {role}"
+
+
+# -------------------------
+# Layout
+# -------------------------
+left, right = st.columns([1, 2])
+
+with left:
+    st.subheader("Employees")
+
+    idx = st.selectbox(
+        "Select employee",
+        options=df.index.tolist(),
+        format_func=employee_label,
+    )
+
+    model = st.text_input("Model", value=os.getenv("OPENAI_MODEL", "gpt-5.2"))
+    temperature = st.slider("Temperature", 0.0, 1.0, 0.2, 0.05)
+
+    use_cache = st.checkbox("Use local cache (avoid re-billing on repeats)", value=True)
+    run_btn = st.button("Generate plan")
+
+emp = df.loc[idx].to_dict()
+
+with right:
+    st.subheader("Profile")
+    st.json(emp)
+
+    if run_btn:
+        if not os.getenv("OPENAI_API_KEY"):
+            st.error("OPENAI_API_KEY not found. Put it in .env or export it in your shell.")
+            st.stop()
+
+        key = file_cache_key(model=model, temperature=float(temperature), employee_row=emp)
+
+        if use_cache:
+            hit = cache_get(key)
+            if hit:
+                st.success("Loaded from cache (no model call).")
+                st.json(hit)
+                st.stop()
+
+        llm = ChatOpenAI(model=model, temperature=float(temperature))
+
+        messages = [
+            SystemMessage(content="You are an L&D partner. Be practical. Avoid fluff. Return valid JSON only."),
+            HumanMessage(content=build_prompt(emp)),
+        ]
+
+        resp = llm.invoke(messages).content
+
+        try:
+            parsed = json.loads(resp)
+        except Exception:
+            st.error("Model did not return valid JSON. Showing raw response:")
+            st.code(resp)
+            st.stop()
+
+        if use_cache:
+            cache_set(key, parsed)
+
+        st.success("Generated new plan.")
+        st.json(parsed)
+
